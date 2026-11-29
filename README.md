@@ -25,6 +25,8 @@ Scores count the 6 scored criteria (C, A, N, S, L, M). I is shown for context on
 ```
 CANSLIM_Scanner/
 ├── canslim_scanner.py       # Core scanner module (importable)
+├── data/
+│   └── sp500_tickers.csv    # Cached S&P 500 constituents (auto-refreshed quarterly)
 ├── tests/
 │   └── test_canslim_scanner.py
 ├── requirements.txt
@@ -43,6 +45,14 @@ python canslim_scanner.py
 ```
 
 Results print in the console and are written to `canslim_results.csv` and `canslim_report.html` in the same folder.
+
+By default the scan covers the sector watchlists below. For a broad CANSLIM hunt, scan the S&P 500 plus growth mid-caps instead:
+
+```bash
+python canslim_scanner.py --universe sp500
+```
+
+The S&P 500 list is cached in `data/sp500_tickers.csv` and refreshed automatically when the cache is more than 90 days old. `--universe growth` scans only the growth mid-cap list, and any watchlist name (e.g. `--universe mega_cap_tech`) scans just that list.
 
 ---
 
@@ -130,6 +140,7 @@ WATCHLISTS = {
 - `yfinance >= 0.2.40`
 - `pandas >= 2.0`
 - `numpy >= 1.24`
+- `lxml >= 4.9` (S&P 500 constituents fetch)
 
 Run the tests with `python -m unittest discover -s tests`.
 
