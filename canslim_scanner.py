@@ -22,6 +22,9 @@ Usage:
 import warnings
 warnings.filterwarnings("ignore")
 
+import argparse
+from pathlib import Path
+
 import yfinance as yf
 import pandas as pd
 import numpy as np
@@ -753,14 +756,120 @@ WATCHLISTS = {
 }
 
 
+# ─────────────────────────────────────────────
+# Broad universes
+# ─────────────────────────────────────────────
+
+# Growth-oriented names outside (or at the growth end of) the S&P 500.
+# Refresh quarterly, after earnings season.
+GROWTH_MIDCAPS = [
+    "SMCI", "ARM", "MU", "AMAT", "LRCX", "KLAC", "MRVL", "ON", "MPWR",
+    "CRWD", "PANW", "NOW", "CRM", "DDOG", "NET", "MDB", "SNOW", "PLTR",
+    "APP", "AXON", "ANET", "TSM", "ASML", "MELI", "SHOP", "SE", "NU",
+    "HOOD", "COIN", "ELF", "ONON", "DECK", "LULU", "CMG", "WING", "CAVA",
+    "HIMS", "MEDP", "INSM", "VRTX", "REGN", "DXCM", "PODD", "FIX", "EME",
+]
+
+SP500_CACHE = Path(__file__).parent / "data" / "sp500_tickers.csv"
+SP500_CACHE_MAX_AGE_DAYS = 90
+SP500_SOURCE_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+
+
+def _normalize_ticker(symbol: str) -> str:
+    """Convert index-style tickers (BRK.B) to Yahoo style (BRK-B)."""
+    return symbol.strip().upper().replace(".", "-")
+
+
+def _fetch_sp500_tickers() -> list:
+    """Fetch current S&P 500 constituents from Wikipedia."""
+    import io
+    import urllib.request
+
+    request = urllib.request.Request(
+        SP500_SOURCE_URL, headers={"User-Agent": "Mozilla/5.0 (CANSLIM scanner)"}
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        html = response.read().decode("utf-8", errors="ignore")
+    tables = pd.read_html(io.StringIO(html))
+    for table in tables:
+        for col in table.columns:
+            if str(col).strip().lower() == "symbol":
+                tickers = [_normalize_ticker(str(s)) for s in table[col].dropna()]
+                tickers = [s for s in tickers if s and s != "NAN"]
+                if len(tickers) > 400:
+                    return tickers
+    raise RuntimeError("Could not find the S&P 500 constituents table")
+
+
+def get_sp500_tickers(refresh: bool = False) -> list:
+    """S&P 500 tickers from the local cache, refreshed quarterly.
+
+    The cache (data/sp500_tickers.csv) is re-fetched when it is missing,
+    older than SP500_CACHE_MAX_AGE_DAYS, or refresh=True. If the fetch
+    fails and a cache exists, the cache is used.
+    """
+    cache_fresh = (
+        SP500_CACHE.exists()
+        and (datetime.now() - datetime.fromtimestamp(SP500_CACHE.stat().st_mtime)).days
+        < SP500_CACHE_MAX_AGE_DAYS
+    )
+    if cache_fresh and not refresh:
+        return pd.read_csv(SP500_CACHE)["Symbol"].tolist()
+    try:
+        tickers = _fetch_sp500_tickers()
+    except Exception:
+        if SP500_CACHE.exists():
+            return pd.read_csv(SP500_CACHE)["Symbol"].tolist()
+        raise
+    SP500_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"Symbol": tickers}).to_csv(SP500_CACHE, index=False)
+    return tickers
+
+
+def get_universe(name: str) -> list:
+    """Resolve a universe name to a deduplicated ticker list.
+
+    "sp500"      — S&P 500 constituents plus GROWTH_MIDCAPS
+    "growth"     — GROWTH_MIDCAPS only
+    "watchlists" — the sector WATCHLISTS above (sample_mixed excluded)
+    Any other WATCHLISTS key returns that list.
+    """
+    key = name.strip().lower()
+    if key == "sp500":
+        symbols = get_sp500_tickers() + GROWTH_MIDCAPS
+    elif key == "growth":
+        symbols = list(GROWTH_MIDCAPS)
+    elif key == "watchlists":
+        symbols = [
+            sym for k, group in WATCHLISTS.items()
+            for sym in group
+            if k != "sample_mixed"
+        ]
+    elif key in WATCHLISTS:
+        symbols = list(WATCHLISTS[key])
+    else:
+        raise ValueError(
+            f"Unknown universe {name!r}; use 'sp500', 'growth', 'watchlists', "
+            f"or one of {sorted(WATCHLISTS)}"
+        )
+    return list(dict.fromkeys(symbols))
+
+
 if __name__ == "__main__":
-    all_symbols = list(dict.fromkeys(
-        sym for key, group in WATCHLISTS.items()
-        for sym in group
-        if key != "sample_mixed"
-    ))
+    parser = argparse.ArgumentParser(description="CAN SLIM stock scanner")
+    parser.add_argument(
+        "--universe", default="watchlists",
+        help="'sp500' (S&P 500 + growth mid-caps), 'growth', 'watchlists' "
+             "(default), or a WATCHLISTS key",
+    )
+    parser.add_argument(
+        "--min-passes", type=int, default=4,
+        help="minimum scored criteria to show (default 4 of 6)",
+    )
+    args = parser.parse_args()
+
     scanner = CANSLIMScanner()
-    results = scanner.scan(all_symbols, min_passes=4)
+    results = scanner.scan(get_universe(args.universe), min_passes=args.min_passes)
     scanner.print_results(results)
     scanner.export_csv(results)
-    scanner.export_html(results)
+    scanner.export_html(results, min_passes=args.min_passes)

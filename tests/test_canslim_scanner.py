@@ -166,5 +166,26 @@ class TestScannerScoring(unittest.TestCase):
             self.assertTrue(os.path.exists(path))
 
 
+class TestUniverses(unittest.TestCase):
+    def test_normalize_ticker(self):
+        self.assertEqual(cs._normalize_ticker("BRK.B"), "BRK-B")
+        self.assertEqual(cs._normalize_ticker(" aapl "), "AAPL")
+
+    def test_growth_universe(self):
+        universe = cs.get_universe("growth")
+        self.assertEqual(universe, cs.GROWTH_MIDCAPS)
+        self.assertEqual(len(universe), len(set(universe)))
+
+    def test_sp500_universe_dedupes(self):
+        with mock.patch.object(cs, "get_sp500_tickers", return_value=["AAPL", "NVDA", "ZZZZ"]):
+            universe = cs.get_universe("sp500")
+        self.assertIn("ZZZZ", universe)
+        self.assertEqual(universe.count("NVDA"), 1)
+
+    def test_unknown_universe_raises(self):
+        with self.assertRaises(ValueError):
+            cs.get_universe("nope")
+
+
 if __name__ == "__main__":
     unittest.main()
