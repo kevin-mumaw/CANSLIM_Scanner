@@ -1,6 +1,6 @@
 # 📈 CAN SLIM Stock Scanner
 
-A Python-based stock screener implementing William O'Neil's **CAN SLIM** methodology from *How to Make Money in Stocks*. Designed for Google Colab or Jupyter Notebook. Built on `yfinance`, `pandas`, and `numpy`.
+A Python-based stock screener implementing William O'Neil's **CAN SLIM** methodology from *How to Make Money in Stocks*. Runs locally. Built on `yfinance`, `pandas`, and `numpy`.
 
 ---
 
@@ -25,7 +25,6 @@ Scores count the 6 scored criteria (C, A, N, S, L, M). I is shown for context on
 ```
 CANSLIM_Scanner/
 ├── canslim_scanner.py       # Core scanner module (importable)
-├── canslim_scanner.ipynb    # Jupyter / Google Colab notebook
 ├── tests/
 │   └── test_canslim_scanner.py
 ├── requirements.txt
@@ -36,23 +35,14 @@ CANSLIM_Scanner/
 
 ## Quickstart
 
-### Option A — Google Colab (recommended)
-
-1. Upload `canslim_scanner.py` via the Colab Files panel
-2. Open `canslim_scanner.ipynb` in Colab
-3. Run cells top to bottom
-
-Or pull directly from GitHub in a Colab cell:
-```python
-!wget -q https://raw.githubusercontent.com/kevin-mumaw/CANSLIM_Scanner/main/canslim_scanner.py
-```
-
-### Option B — Local Jupyter
+Run from the repo folder:
 
 ```bash
 pip install -r requirements.txt
-jupyter notebook canslim_scanner.ipynb
+python canslim_scanner.py
 ```
+
+Results print in the console and are written to `canslim_results.csv` and `canslim_report.html` in the same folder.
 
 ---
 
