@@ -48,10 +48,16 @@ CONFIG = {
 # Helpers
 # ─────────────────────────────────────────────
 def _pct_change(new_val, old_val) -> Optional[float]:
-    """Safe percent change calculation."""
-    if old_val is None or old_val == 0 or np.isnan(old_val):
+    """Safe percent change calculation.
+
+    Returns None when the base value is missing or non-positive: growth
+    from a loss (e.g. EPS -$1.00 -> -$0.50) is not earnings growth.
+    """
+    if new_val is None or old_val is None:
         return None
-    return ((new_val - old_val) / abs(old_val)) * 100
+    if np.isnan(new_val) or np.isnan(old_val) or old_val <= 0:
+        return None
+    return ((new_val - old_val) / old_val) * 100
 
 
 def _safe_get(series: pd.Series, idx: int) -> Optional[float]:
@@ -63,15 +69,33 @@ def _safe_get(series: pd.Series, idx: int) -> Optional[float]:
         return None
 
 
+def _weighted_perf(history: pd.DataFrame) -> Optional[float]:
+    """IBD-style weighted price performance: 40% last quarter, 20% each prior 3."""
+    if history is None or history.empty:
+        return None
+    c = history["Close"].dropna()
+    n = len(c)
+    if n < 189:
+        return None
+    p3  = (c.iloc[-1]   / c.iloc[-63]  - 1) * 100
+    p6  = (c.iloc[-63]  / c.iloc[-126] - 1) * 100
+    p9  = (c.iloc[-126] / c.iloc[-189] - 1) * 100
+    p12 = (c.iloc[-189] / c.iloc[-252] - 1) * 100 if n >= 252 else 0
+    return 0.40 * p3 + 0.20 * p6 + 0.20 * p9 + 0.20 * p12
+
+
 # ─────────────────────────────────────────────
 # Individual CAN SLIM checks
 # ─────────────────────────────────────────────
 
-def check_C(ticker: yf.Ticker) -> dict:
+def check_C(ticker: yf.Ticker, config: dict = None) -> dict:
     """
     C - Current Quarterly EPS Growth >= 25% YoY.
     Compares most recent quarter EPS vs same quarter last year.
+    Both quarters must have positive EPS; improving from a loss is not
+    counted as earnings growth.
     """
+    cfg = config or CONFIG
     result = {"score": False, "value": None, "detail": "Insufficient data"}
     try:
         income = ticker.quarterly_income_stmt
@@ -82,45 +106,54 @@ def check_C(ticker: yf.Ticker) -> dict:
         eps_rows = [r for r in income.index if "diluted" in r.lower() and "eps" in r.lower()]
         if not eps_rows:
             eps_rows = [r for r in income.index if "basic" in r.lower() and "eps" in r.lower()]
+        used_net_income = False
         if not eps_rows:
-            # Fall back to net income / shares
+            # Fall back to net income growth (labeled as such; share-count
+            # changes mean it is not identical to EPS growth)
             ni_rows = [r for r in income.index if "net income" in r.lower()]
             if not ni_rows:
                 return result
-            ni_series = income.loc[ni_rows[0]].dropna()
-            if len(ni_series) < 5:
-                return result
-            current_eps = _safe_get(ni_series, 0)
-            year_ago_eps = _safe_get(ni_series, 4)
+            series = income.loc[ni_rows[0]].dropna()
+            used_net_income = True
         else:
-            eps_series = income.loc[eps_rows[0]].dropna()
-            if len(eps_series) < 5:
-                return result
-            current_eps = _safe_get(eps_series, 0)
-            year_ago_eps = _safe_get(eps_series, 4)
+            series = income.loc[eps_rows[0]].dropna()
+
+        if len(series) < 5:
+            return result
+        current_eps = _safe_get(series, 0)
+        year_ago_eps = _safe_get(series, 4)
 
         if current_eps is None or year_ago_eps is None:
+            return result
+        if current_eps <= 0 or year_ago_eps <= 0:
+            result["detail"] = (
+                f"EPS not positive in both quarters "
+                f"({year_ago_eps:.2f} -> {current_eps:.2f}); growth not counted"
+            )
             return result
 
         growth = _pct_change(current_eps, year_ago_eps)
         if growth is None:
             return result
 
-        passed = growth >= CONFIG["C_min_eps_growth"]
+        passed = growth >= cfg["C_min_eps_growth"]
+        label = "Q net income growth (EPS unavailable)" if used_net_income else "Q EPS growth"
         result.update({
             "score": passed,
             "value": round(growth, 1),
-            "detail": f"Q EPS growth: {growth:.1f}% (min {CONFIG['C_min_eps_growth']}%)"
+            "detail": f"{label}: {growth:.1f}% (min {cfg['C_min_eps_growth']}%)"
         })
     except Exception as e:
         result["detail"] = f"Error: {e}"
     return result
 
 
-def check_A(ticker: yf.Ticker) -> dict:
+def check_A(ticker: yf.Ticker, config: dict = None) -> dict:
     """
     A - Annual EPS Growth >= 25% (3-year average growth rate).
+    All four annual EPS values in the window must be positive.
     """
+    cfg = config or CONFIG
     result = {"score": False, "value": None, "detail": "Insufficient data"}
     try:
         income = ticker.income_stmt  # annual
@@ -131,21 +164,28 @@ def check_A(ticker: yf.Ticker) -> dict:
         if not eps_rows:
             eps_rows = [r for r in income.index if "basic" in r.lower() and "eps" in r.lower()]
 
+        used_net_income = False
         if not eps_rows:
             ni_rows = [r for r in income.index if "net income" in r.lower()]
             if not ni_rows:
                 return result
             series = income.loc[ni_rows[0]].dropna()
+            used_net_income = True
         else:
             series = income.loc[eps_rows[0]].dropna()
 
         if len(series) < 4:
             return result
 
+        values = [_safe_get(series, i) for i in range(4)]
+        if any(v is None or v <= 0 for v in values):
+            result["detail"] = "Annual EPS not positive across the 3-year window; growth not counted"
+            return result
+
         # Calculate YoY growth for 3 years
         growths = []
         for i in range(3):
-            g = _pct_change(_safe_get(series, i), _safe_get(series, i + 1))
+            g = _pct_change(values[i], values[i + 1])
             if g is not None:
                 growths.append(g)
 
@@ -153,58 +193,63 @@ def check_A(ticker: yf.Ticker) -> dict:
             return result
 
         avg_growth = np.mean(growths)
-        passed = avg_growth >= CONFIG["A_min_annual_eps_growth"]
+        passed = avg_growth >= cfg["A_min_annual_eps_growth"]
+        label = "3-yr avg annual net income growth (EPS unavailable)" if used_net_income else "3-yr avg annual EPS growth"
         result.update({
             "score": passed,
             "value": round(avg_growth, 1),
-            "detail": f"3-yr avg annual EPS growth: {avg_growth:.1f}% (min {CONFIG['A_min_annual_eps_growth']}%)"
+            "detail": f"{label}: {avg_growth:.1f}% (min {cfg['A_min_annual_eps_growth']}%)"
         })
     except Exception as e:
         result["detail"] = f"Error: {e}"
     return result
 
 
-def check_N(history: pd.DataFrame) -> dict:
+def check_N(history: pd.DataFrame, config: dict = None) -> dict:
     """
     N - New Highs / Near 52-week high (within N_near_high_pct%).
-    Bonus: flag if price is breaking out on high volume.
+    The 52-week high uses intraday highs when available.
     """
+    cfg = config or CONFIG
     result = {"score": False, "value": None, "detail": "Insufficient data"}
     try:
         if history.empty or len(history) < 20:
             return result
 
         close = history["Close"]
-        high_52w = close.rolling(252).max().iloc[-1]
+        high_series = history["High"] if "High" in history.columns else close
+        high_52w = high_series.rolling(252).max().iloc[-1]
         current = close.iloc[-1]
 
         pct_from_high = ((high_52w - current) / high_52w) * 100
-        passed = pct_from_high <= CONFIG["N_near_high_pct"]
+        passed = pct_from_high <= cfg["N_near_high_pct"]
 
         result.update({
             "score": passed,
             "value": round(pct_from_high, 1),
-            "detail": f"{pct_from_high:.1f}% below 52-wk high of {high_52w:.2f} (max {CONFIG['N_near_high_pct']}%)"
+            "detail": f"{pct_from_high:.1f}% below 52-wk high of {high_52w:.2f} (max {cfg['N_near_high_pct']}%)"
         })
     except Exception as e:
         result["detail"] = f"Error: {e}"
     return result
 
 
-def check_S(history: pd.DataFrame) -> dict:
+def check_S(history: pd.DataFrame, config: dict = None) -> dict:
     """
-    S - Supply & Demand: Up/Down Volume Ratio.
-    Up days with above-avg volume vs down days with above-avg volume.
+    S - Supply & Demand: Up/Down Volume Ratio over the most recent
+    vol_avg_days trading days. Up days with above-average volume vs
+    down days with above-average volume.
     """
+    cfg = config or CONFIG
     result = {"score": False, "value": None, "detail": "Insufficient data"}
     try:
-        if history.empty or len(history) < CONFIG["vol_avg_days"]:
+        if history.empty or len(history) < cfg["vol_avg_days"]:
             return result
 
         df = history.copy()
-        df["avg_vol"] = df["Volume"].rolling(CONFIG["vol_avg_days"]).mean()
+        df["avg_vol"] = df["Volume"].rolling(cfg["vol_avg_days"]).mean()
         df["price_change"] = df["Close"].diff()
-        df = df.dropna()
+        df = df.dropna().tail(cfg["vol_avg_days"])
 
         above_avg = df[df["Volume"] > df["avg_vol"]]
         up_vol   = above_avg[above_avg["price_change"] > 0]["Volume"].sum()
@@ -215,11 +260,11 @@ def check_S(history: pd.DataFrame) -> dict:
         else:
             ratio = up_vol / down_vol
 
-        passed = ratio >= CONFIG["S_min_ud_ratio"]
+        passed = ratio >= cfg["S_min_ud_ratio"]
         result.update({
             "score": passed,
             "value": round(ratio, 2),
-            "detail": f"Up/Down vol ratio: {ratio:.2f} (min {CONFIG['S_min_ud_ratio']})"
+            "detail": f"{cfg['vol_avg_days']}-day Up/Down vol ratio: {ratio:.2f} (min {cfg['S_min_ud_ratio']})"
         })
     except Exception as e:
         result["detail"] = f"Error: {e}"
@@ -227,56 +272,47 @@ def check_S(history: pd.DataFrame) -> dict:
 
 
 def check_L(history: pd.DataFrame, spy_history: pd.DataFrame,
-            universe_perfs: list = None) -> dict:
+            universe_perfs: list = None, config: dict = None) -> dict:
     """
     L - Leader or Laggard: RS Rating proxy (0-99).
-    Uses IBD-style weighted performance formula:
-      40% last quarter + 20% each of prior 3 quarters.
-    RS Rating is a percentile rank within the scanned universe.
+    Uses IBD-style weighted performance (40% last quarter + 20% each
+    prior 3 quarters). With a scanned universe of 20+ symbols the
+    rating is a percentile rank within that universe; with fewer, a
+    percentile would be meaningless, so the rating maps the stock's
+    weighted-performance spread vs SPY instead.
     """
+    cfg = config or CONFIG
     result = {"score": False, "value": None, "detail": "Insufficient data"}
     try:
         if history.empty or spy_history.empty:
             return result
 
-        def weighted_perf(h):
-            c = h["Close"].dropna()
-            n = len(c)
-            if n < 189:
-                return None
-            p3  = (c.iloc[-1]   / c.iloc[-63]  - 1) * 100 if n >= 63  else 0
-            p6  = (c.iloc[-63]  / c.iloc[-126] - 1) * 100 if n >= 126 else 0
-            p9  = (c.iloc[-126] / c.iloc[-189] - 1) * 100 if n >= 189 else 0
-            p12 = (c.iloc[-189] / c.iloc[-252] - 1) * 100 if n >= 252 else 0
-            return 0.40 * p3 + 0.20 * p6 + 0.20 * p9 + 0.20 * p12
-
-        stock_perf = weighted_perf(history)
-        spy_perf   = weighted_perf(spy_history)
+        stock_perf = _weighted_perf(history)
+        spy_perf   = _weighted_perf(spy_history)
 
         if stock_perf is None or spy_perf is None:
             return result
 
-        if universe_perfs and len(universe_perfs) > 1:
-            valid = [p for p in universe_perfs if p is not None]
-            if valid:
-                below = sum(1 for p in valid if p < stock_perf)
-                rs_rating = round(below / len(valid) * 99)
-            else:
-                rs_rating = 50
+        valid = [p for p in (universe_perfs or []) if p is not None]
+        if len(valid) >= 20:
+            below = sum(1 for p in valid if p < stock_perf)
+            rs_rating = round(below / len(valid) * 99)
+            basis = f"percentile of {len(valid)} scanned symbols"
         else:
             spread = stock_perf - spy_perf
             rs_rating = max(1, min(99, 50 + spread * 1.5))
+            basis = "spread vs SPY (universe too small to rank)"
 
         rs_rating = max(0, min(99, rs_rating))
-        passed = rs_rating >= CONFIG["L_min_rs_rating"]
+        passed = rs_rating >= cfg["L_min_rs_rating"]
 
         result.update({
             "score": passed,
             "value": round(rs_rating, 1),
             "detail": (
-                f"RS Rating: {rs_rating:.0f}/99 | "
+                f"RS Rating: {rs_rating:.0f}/99 ({basis}) | "
                 f"Stock: {stock_perf:.1f}% vs SPY: {spy_perf:.1f}% "
-                f"(min RS {CONFIG['L_min_rs_rating']})"
+                f"(min RS {cfg['L_min_rs_rating']})"
             )
         })
     except Exception as e:
@@ -310,7 +346,7 @@ def check_I(ticker: yf.Ticker) -> dict:
     return result
 
 
-def check_M(spy_history: pd.DataFrame) -> dict:
+def check_M(spy_history: pd.DataFrame, config: dict = None) -> dict:
     """
     M - Market Direction.
     Pass if SPY is above its 50-day MA.
@@ -318,6 +354,7 @@ def check_M(spy_history: pd.DataFrame) -> dict:
       - Rally attempt underway (SPY up 4+ days from a low)
       - A big gain day (>1.7%) on volume > prior day
     """
+    cfg = config or CONFIG
     result = {"score": False, "value": None, "detail": "Insufficient data", "ftd": False}
     try:
         if spy_history.empty or len(spy_history) < 60:
@@ -325,26 +362,26 @@ def check_M(spy_history: pd.DataFrame) -> dict:
 
         close  = spy_history["Close"]
         volume = spy_history["Volume"]
-        ma50   = close.rolling(CONFIG["M_spy_above_ma_days"]).mean()
+        ma50   = close.rolling(cfg["M_spy_above_ma_days"]).mean()
 
         current_price = close.iloc[-1]
         current_ma50  = ma50.iloc[-1]
         above_ma      = current_price > current_ma50
 
-        # Follow-Through Day detection (simplified)
-        recent = spy_history.tail(20).copy()
+        # Follow-Through Day detection: anchor to the most recent
+        # closing low in the last 30 sessions (the rally attempt starts
+        # the next session). An FTD is a gain of 1.7%+ on volume higher
+        # than the prior day, on attempt day 4-10.
+        recent = spy_history.tail(30).copy()
         recent["ret"] = recent["Close"].pct_change()
         ftd = False
-        for i in range(4, len(recent)):
+        low_pos = int(recent["Close"].values.argmin())
+        for i in range(low_pos + 4, min(low_pos + 11, len(recent))):
             day = recent.iloc[i]
             prev = recent.iloc[i - 1]
-            # Rally day: +1.7% on higher volume
             if day["ret"] >= 0.017 and day["Volume"] > prev["Volume"]:
-                # Check prior 3 days were also positive (rally attempt)
-                prior_rets = [recent.iloc[i - j]["ret"] for j in range(1, 4)]
-                if sum(r > 0 for r in prior_rets) >= 2:
-                    ftd = True
-                    break
+                ftd = True
+                break
 
         pct_above_ma = _pct_change(current_price, current_ma50)
         result.update({
@@ -396,8 +433,12 @@ class CANSLIMScanner:
             self._spy_ticker  = spy
         return self._spy_ticker, self._spy_history
 
-    def scan_one(self, symbol: str) -> dict:
-        """Run all CAN SLIM checks on a single ticker symbol."""
+    def scan_one(self, symbol: str, _ticker=None, _history=None) -> dict:
+        """Run all CAN SLIM checks on a single ticker symbol.
+
+        I is informational and is not counted in "passes"; the scored
+        criteria are C, A, N, S, L, M (6 total).
+        """
         print(f"\n{'─'*50}")
         print(f"  Scanning: {symbol}")
         print(f"{'─'*50}")
@@ -408,17 +449,17 @@ class CANSLIMScanner:
             "scanned": datetime.now().strftime("%Y-%m-%d %H:%M"),
             "C": {}, "A": {}, "N": {}, "S": {}, "L": {}, "I": {}, "M": {},
             "passes": 0,
-            "total":  7,
+            "total":  6,
             "error":  None
         }
 
         try:
-            ticker  = yf.Ticker(symbol)
+            ticker = _ticker if _ticker is not None else yf.Ticker(symbol)
             try:
                 output["name"] = ticker.info.get("longName", symbol) or symbol
             except Exception:
                 pass
-            history = ticker.history(period="2y")
+            history = _history if _history is not None else ticker.history(period="2y")
 
             if history.empty:
                 output["error"] = f"No price history for {symbol}"
@@ -431,17 +472,17 @@ class CANSLIMScanner:
 
             _, spy_history = self._get_spy_data()
 
-            output["C"] = check_C(ticker)
-            output["A"] = check_A(ticker)
-            output["N"] = check_N(history)
-            output["S"] = check_S(history)
-            output["L"] = check_L(history, spy_history)
+            output["C"] = check_C(ticker, self.config)
+            output["A"] = check_A(ticker, self.config)
+            output["N"] = check_N(history, self.config)
+            output["S"] = check_S(history, self.config)
+            output["L"] = check_L(history, spy_history, config=self.config)
             output["I"] = check_I(ticker)
-            output["M"] = check_M(spy_history)
+            output["M"] = check_M(spy_history, self.config)
 
             output["passes"] = sum(
                 output[k].get("score", False)
-                for k in ["C", "A", "N", "S", "L", "I", "M"]
+                for k in ["C", "A", "N", "S", "L", "M"]
             )
 
         except Exception as e:
@@ -452,56 +493,46 @@ class CANSLIMScanner:
     def scan(self, symbols: list, min_passes: int = 4) -> list:
         """
         Scan a list of symbols. Two-pass approach:
-        Pass 1 — scan all symbols and collect weighted performances.
-        Pass 2 — assign percentile RS ratings across the full universe.
+        Pass 1 — fetch each history once, scan all symbols.
+        Pass 2 — assign RS ratings across the full universe.
+        "passes" counts the 6 scored criteria (C, A, N, S, L, M);
+        I is informational only.
         """
         print(f"\n{'='*50}")
         print(f"  CAN SLIM Scanner — {len(symbols)} symbols")
-        print(f"  Min passes required: {min_passes}/7")
+        print(f"  Min passes required: {min_passes}/6 scored criteria")
         print(f"{'='*50}")
 
         raw_results = []
         histories   = {}
 
         for s in symbols:
-            result = self.scan_one(s.upper().strip())
-            raw_results.append(result)
+            sym = s.upper().strip()
+            ticker = yf.Ticker(sym)
             try:
-                h = yf.Ticker(s.upper()).history(period="2y")
+                h = ticker.history(period="2y")
                 if h.index.tz is not None:
                     h.index = h.index.tz_localize(None)
                 h = h.dropna(subset=["Close"])
-                histories[s.upper()] = h
             except Exception:
-                histories[s.upper()] = None
+                h = None
+            histories[sym] = h
+            raw_results.append(self.scan_one(sym, _ticker=ticker, _history=h))
 
         _, spy_history = self._get_spy_data()
 
-        def weighted_perf(h):
-            if h is None or h.empty:
-                return None
-            c = h["Close"].dropna()
-            n = len(c)
-            if n < 189:
-                return None
-            p3  = (c.iloc[-1]   / c.iloc[-63]  - 1) * 100 if n >= 63  else 0
-            p6  = (c.iloc[-63]  / c.iloc[-126] - 1) * 100 if n >= 126 else 0
-            p9  = (c.iloc[-126] / c.iloc[-189] - 1) * 100 if n >= 189 else 0
-            p12 = (c.iloc[-189] / c.iloc[-252] - 1) * 100 if n >= 252 else 0
-            return 0.40 * p3 + 0.20 * p6 + 0.20 * p9 + 0.20 * p12
-
-        universe_perfs = [weighted_perf(histories.get(s.upper())) for s in symbols]
+        universe_perfs = [_weighted_perf(histories.get(s.upper().strip())) for s in symbols]
 
         for result in raw_results:
             sym = result["symbol"]
             h   = histories.get(sym)
             if h is not None and not h.empty:
-                result["L"] = check_L(h, spy_history, universe_perfs)
+                result["L"] = check_L(h, spy_history, universe_perfs, config=self.config)
 
         for result in raw_results:
             result["passes"] = sum(
                 result[k].get("score", False)
-                for k in ["C", "A", "N", "S", "L", "I", "M"]
+                for k in ["C", "A", "N", "S", "L", "M"]
             )
 
         raw_results.sort(key=lambda x: x["passes"], reverse=True)
@@ -529,11 +560,11 @@ class CANSLIMScanner:
             sym    = r["symbol"]
             name   = r.get("name", sym)
             passes = r["passes"]
-            bar    = "█" * passes + "░" * (7 - passes)
+            bar    = "█" * passes + "░" * (6 - passes)
             label  = f"{sym} — {name}" if name and name != sym else sym
 
             print(f"\n  {label}")
-            print(f"  {'':8s}  [{bar}]  {passes}/7 criteria met")
+            print(f"  {'':8s}  [{bar}]  {passes}/6 scored criteria met (I informational)")
             if r.get("error"):
                 print(f"    ⚠ Error: {r['error']}")
                 continue
@@ -553,6 +584,12 @@ class CANSLIMScanner:
         Convert scan results to a tidy summary DataFrame.
         Useful for sorting, filtering, and export to CSV.
         """
+        columns = ["Symbol", "Name", "Passes", "Scanned", "Error"] + [
+            f"{k}_{suffix}" for k in ["C", "A", "N", "S", "L", "I", "M"]
+            for suffix in ["pass", "value", "detail"]
+        ]
+        if not results:
+            return pd.DataFrame(columns=columns)
         rows = []
         for r in results:
             row = {
@@ -580,7 +617,7 @@ class CANSLIMScanner:
         print(f"\n  Exported {len(df)} rows → {filename}")
         return df
 
-    def export_html(self, results: list, filename: str = "canslim_report.html"):
+    def export_html(self, results: list, filename: str = "canslim_report.html", min_passes: int = 4):
         """
         Export results to a color-coded HTML report.
         Opens in any browser — no server required.
@@ -601,13 +638,13 @@ class CANSLIMScanner:
 
         def bar(passes):
             filled = "█" * passes
-            empty  = "░" * (7 - passes)
+            empty  = "░" * (6 - passes)
             return f'<span class="bar">{filled}<span class="empty">{empty}</span></span>'
 
         def score_class(passes):
-            if passes == 7: return "score-7"
-            if passes >= 6: return "score-6"
-            if passes >= 5: return "score-5"
+            if passes == 6: return "score-7"
+            if passes >= 5: return "score-6"
+            if passes >= 4: return "score-5"
             return "score-4"
 
         cards = ""
@@ -637,7 +674,7 @@ class CANSLIMScanner:
                         <span class="symbol">{sym}</span>
                         <span class="company-name">{name}</span>
                     </div>
-                    <span class="passes">{passes}/7</span>
+                    <span class="passes">{passes}/6</span>
                     {bar(passes)}
                 </div>
                 <table>{rows}</table>
@@ -688,7 +725,7 @@ class CANSLIMScanner:
 <body>
 <h1>📊 CAN SLIM Scanner</h1>
 <p class="subtitle">Report generated {_dt.now().strftime('%Y-%m-%d %H:%M')} &nbsp;|&nbsp;
-{len(results)} symbol(s) shown &nbsp;|&nbsp; Min 4/7 criteria</p>
+{len(results)} symbol(s) shown &nbsp;|&nbsp; Min {min_passes}/6 scored criteria (I informational)</p>
 <div class="grid">{cards}</div>
 </body>
 </html>"""
